@@ -18,6 +18,7 @@ import _bootstrap  # noqa: F401  # registers core/tables/figures on sys.path
 
 from show_imgs import ImageShow
 import config as cfg
+from util import thin_mask
 
 
 # ====================================================================== #
@@ -256,17 +257,23 @@ class LaneStitcher:
     parallel_lateral = 30.0  # maximum lateral gap of parallel bodies (px)
     turn_penalty = 3.0       # curvature penalty for next-point selection during sampling. Prefers the straighter continuation at branches (0 = distance only)
     dir_lookback_px = 30     # stabilize the next-point direction by taking the reference from a point ~this far back (using only the previous point causes wobble)
+    search_radius = 30       # r_max: upper bound of one tracing step (px). With sample_stride it forms the admissible band of Eq. (2)
+    min_trace_len = 3        # discard a traced polyline whose arc length is below this (px)
     min_lane_len = 10        # remove lines shorter than this after merging (once connection is done). 10px is optimal (removes only noise, AP +0.5%p)
     smooth_window = 5        # moving-average window size for point smoothing after merge (points)
     smooth_iters = 1         # number of smoothing iterations
     residual_pass = True     # extract once more from the seg region left after the first pass (recover the opposite side of a double line)
     residual_remove_width = 7 # thickness for erasing the first-pass line trace during residual extraction (px)
 
-    def __init__(self, data_path: str, pred_path: str, result_path: str, thickness: int = 3, sample_stride: int = 10, extend_len: int = 20, visualize: bool = True, do_clean: bool = True, split: str = 'validation'):
+    def __init__(self, data_path: str, pred_path: str, result_path: str, thickness: int = 3, sample_stride: int = 10, extend_len: int = 20, visualize: bool = True, do_clean: bool = True, residual_pass: bool = True, split: str = 'validation', class_extend_lens: Dict[int, int] = None):
         self.thickness = thickness
         self.sample_stride = sample_stride
         self.extend_len = extend_len
+        # per-class override of extend_len ({class_id: px}); classes not listed use extend_len.
+        # A shorter reach for no_parking_stopping_line keeps merging from bridging a side street.
+        self.class_extend_lens = dict(class_extend_lens or {})
         self.do_clean = do_clean  # if False, skip clean_lines(trim) and run only the 3 stages
+        self.residual_pass = residual_pass  # if False, skip stage 2 (component ablation, S4)
         self._data_path = data_path
         self._pred_path = pred_path
         self._result_path = result_path
@@ -318,7 +325,12 @@ class LaneStitcher:
             #          If do_clean=True, trim center_line parallel overlaps; if False, only re-id.
             combined = first + res
             lines = self._clean_lines(combined) if self.do_clean else self._reindex_lines(combined)
-            result_jsons[0] += self.convert_to_json(self._smoothed_copies(lines), image_id)
+            # The origin output is filtered on the same rule as every merge output below, so the
+            # un-merged condition is scored under the conditions the merged ones and the competing
+            # baseline all use. `lines` itself stays unfiltered and carries the short fragments
+            # into the merge loop, where they are still valid material to chain.
+            result_jsons[0] += self.convert_to_json(
+                self._smoothed_copies(self._filter_short(lines)), image_id)
             images_to_save = {'src_img': image, 'anno_img': anno_img, 'pred_img': pred_img, 'origin': line_img}
 
             # Stage 4: merge_lines -- serially connect (stitch) end-to-end overlapping lines. Repeat 3 times.
@@ -331,7 +343,7 @@ class LaneStitcher:
                 images_to_save[f'merge{n}'] = line_img
 
             if self._visualize:
-                self._imshow_save.show_imgs(images_to_save, wait_ms=1)
+                self._imshow_save.show_imgs(self._display_panels(images_to_save), wait_ms=1)
             # self.save_images(self._imshow_save.update_whole_image(), file_name)
             # self._imshow_proc.display(1)
             counts = ', '.join(f'merge{n}={len(result_jsons[n])}' for n in range(self.num_merges + 1))
@@ -493,9 +505,10 @@ class LaneStitcher:
 
             show_blobs = line_blobs.astype(np.int16)
 
-            # apply cv2.ximgproc.thinning (extract thin lines)
-            # (cv2.ximgproc.thinning requires the input to be a binary image)
-            line_img = cv2.ximgproc.thinning(blob_mask, thinningType=cv2.ximgproc.THINNING_ZHANGSUEN)
+            # Zhang-Suen thinning, border-padded: cv2.ximgproc.thinning never removes pixels of
+            # the outermost row/column, so a lane running off the tile edge would keep an
+            # unthinned stub there (util.thin_mask). The baselines use the same operator.
+            line_img = thin_mask(blob_mask)
 
             # accumulate the result into line_map (overwrite overlapping regions)
             line_map[line_img > 0] = fill_value
@@ -516,10 +529,10 @@ class LaneStitcher:
                 line_string.id = None
                 continue
             line_string.length = np.sum(np.linalg.norm(np.diff(line_string.points, axis=0), axis=1))
-            if line_string.length < 3:
+            if line_string.length < self.min_trace_len:
                 line_string.id = None
                 continue
-            line_string = self._extrapolate_line(line_string, self.extend_len, self.sample_stride)
+            line_string = self._extrapolate_line(line_string, self.extend_len_for(line_string.class_id), self.sample_stride)
 
         line_strings = [ls for ls in line_strings if ls.id is not None]
         # sort in descending order by line length
@@ -550,8 +563,17 @@ class LaneStitcher:
             with np.errstate(invalid='ignore', divide='ignore'):
                 cos_ang = np.sum(vecs * direction, axis=1) / (distances * dir_norm + 1e-9)
             # valid candidates: distance [stride,30) & forward (90° cone). Does not cut the line with a hard gate.
-            valid_mask = (distances < 30) & (distances >= stride) & (cos_ang >= 0)
+            valid_mask = (distances < self.search_radius) & (distances >= stride) & (cos_ang >= 0)
             if np.sum(valid_mask) == 0:
+                # No pixel a full stride ahead: the skeleton ends within one stride of the tip.
+                # Keep its last pixel as the endpoint instead of dropping up to stride-1 px of lane.
+                tail_mask = (distances > 0) & (distances < stride) & (cos_ang >= 0)
+                if np.any(tail_mask):
+                    last = points[np.argmax(np.where(tail_mask, distances, -1.0))]
+                    if to_tail:
+                        sorted_points.append(last)
+                    else:
+                        sorted_points.insert(0, last)
                 break
             # select by distance + curvature penalty -> prefer the candidate that continues straight at a branch (straight lines pass through as is)
             score = distances * (1.0 + self.turn_penalty * (1.0 - cos_ang))
@@ -578,15 +600,18 @@ class LaneStitcher:
             tip, ref = sorted_points[0], sorted_points[min(n - 1, back)]
         return np.asarray(tip) - np.asarray(ref)
 
+    def extend_len_for(self, class_id: int) -> int:
+        """Endpoint extension length of one class: the per-class override if given, else extend_len."""
+        return int(self.class_extend_lens.get(int(class_id), self.extend_len))
+
     def _extrapolate_line(self, line_string: Strand, extend_len: int, stride: int) -> Strand:
         points = line_string.points  # (N,2) array
         N = len(points)
-        n_ext = extend_len // stride
 
         head_prev_idx = min(max(N // 3, 3), N - 1)
-        head_ext = self._extend_endpoint(points[0], points[head_prev_idx], n_ext, stride)
+        head_ext = self._extend_endpoint(points[0], points[head_prev_idx], extend_len, stride)
         tail_prev_idx = N - 1 - min(max(N // 3, 3), N - 1)
-        tail_ext = self._extend_endpoint(points[-1], points[tail_prev_idx], n_ext, stride)
+        tail_ext = self._extend_endpoint(points[-1], points[tail_prev_idx], extend_len, stride)
 
         n_head = len(head_ext)
         ext_points = np.vstack([head_ext[::-1], points, tail_ext]) if n_head > 0 else np.vstack([points, tail_ext])
@@ -596,13 +621,16 @@ class LaneStitcher:
         line_string.src_range = (n_head, n_head + N - 1)
         return line_string
 
-    def _extend_endpoint(self, tip: np.ndarray, prev: np.ndarray, n_ext: int, stride: int) -> np.ndarray:
+    def _extend_endpoint(self, tip: np.ndarray, prev: np.ndarray, extend_len: int, stride: int) -> np.ndarray:
+        """Points one stride apart beyond the tip, the last one exactly extend_len away (Eq. (4)).
+        extend_len need not be a multiple of the stride: 12 px at stride 5 gives 5, 10, 12."""
         direction = tip - prev
         norm = np.linalg.norm(direction)
-        if norm == 0:
+        if norm == 0 or extend_len <= 0:
             return np.empty((0, 2), dtype=np.float64)
         direction = direction / norm
-        return np.array([tip + direction * stride * i for i in range(1, n_ext + 1)])
+        reach = [min(stride * i, extend_len) for i in range(1, int(np.ceil(extend_len / stride)) + 1)]
+        return np.array([tip + direction * r for r in reach])
 
     def _reindex_lines(self, lines: List[Strand]) -> List[Strand]:
         """Make the line ids unique (avoid label-map collisions) and recompute the extension points.
@@ -612,7 +640,7 @@ class LaneStitcher:
             if l.points is None or len(l.points) < 2:
                 continue
             l.id = self.id_offset + i
-            out.append(self._extrapolate_line(l, self.extend_len, self.sample_stride))
+            out.append(self._extrapolate_line(l, self.extend_len_for(l.class_id), self.sample_stride))
         return out
 
     def _clean_lines(self, lines: List[Strand]) -> List[Strand]:
@@ -647,15 +675,19 @@ class LaneStitcher:
 
     def _residual_pred(self, pred_img: np.ndarray, lines: List[Strand]) -> np.ndarray:
         """Residual prediction image with the first-pass lines' trace (thickness residual_remove_width) erased from the seg map.
-        Erased pixels are set to background (0) so the same line is not picked up again during residual extraction."""
-        mask = np.zeros((self._img_shape[0], self._img_shape[1]), dtype=np.uint8)
-        for l in lines:
-            if l.points is None or len(l.points) < 2:
-                continue
-            pts = l.points.reshape((-1, 1, 2)).astype(np.int32)
-            cv2.polylines(mask, [pts], isClosed=False, color=255, thickness=self.residual_remove_width)
+        Erased pixels are set to background (0) so the same line is not picked up again during residual extraction.
+        A trace erases only the pixels of its own class: a lane_line traced beside a center_line branch must not
+        cut that branch apart."""
         residual = pred_img.copy()
-        residual[mask > 0] = 0
+        for class_id in {l.class_id for l in lines}:
+            mask = np.zeros((self._img_shape[0], self._img_shape[1]), dtype=np.uint8)
+            for l in lines:
+                if l.class_id != class_id or l.points is None or len(l.points) < 2:
+                    continue
+                pts = l.points.reshape((-1, 1, 2)).astype(np.int32)
+                cv2.polylines(mask, [pts], isClosed=False, color=255, thickness=self.residual_remove_width)
+            own = np.all(pred_img == self._palette[class_id], axis=-1)
+            residual[(mask > 0) & own] = 0
         return residual
 
     def _smoothed_copies(self, lines: List[Strand]) -> List[Strand]:
@@ -731,7 +763,7 @@ class LaneStitcher:
             chained = concat_polylines_in_series([lines[k].points for k in idxs])
             base.points = np.rint(chained).astype(np.int32)
             base.length = arc_length(base.points)
-            out.append(self._extrapolate_line(base, self.extend_len, self.sample_stride))
+            out.append(self._extrapolate_line(base, self.extend_len_for(base.class_id), self.sample_stride))
         return out
 
     def _find_overlap(self, line_strings: List[Strand], this_line: Strand) -> Set[int]:
@@ -827,10 +859,28 @@ class LaneStitcher:
         cv2.polylines(image, [pts], isClosed=False, color=(line_string.id, line_string.id, line_string.id), thickness=thickness)
         return image
 
+    def _display_panels(self, images: Dict[str, np.ndarray]):
+        """The window panels with the excluded classes taken out of the GT and prediction maps.
+
+        Visualization only -- extraction always reads the untouched maps from _read_image."""
+        panels = dict(images)
+        for key in ('anno_img', 'pred_img'):
+            panels[key] = self._hide_excluded(panels.get(key))
+        return panels
+
+    def _hide_excluded(self, color_img):
+        """Copy of a class-colored map with the pixels of cfg.EXCLUDE_IDS blacked out."""
+        if color_img is None:
+            return None
+        image = color_img.copy()
+        for class_id in cfg.EXCLUDE_IDS:
+            image[np.all(color_img == self._palette[class_id], axis=-1)] = 0
+        return image
+
     def _draw_colored_lines(self, pred_img, line_strings : List[Strand], extended=False, select=None):
         image = pred_img.copy()
         for line in line_strings:
-            if line.id is None:
+            if line.id is None or line.class_id in cfg.EXCLUDE_IDS:
                 continue
             color = self._palette[line.class_id]
             if extended:

@@ -1,0 +1,4 @@
+# git-crypt: Claude Code 설정·스킬은 GitHub에 암호문으로만 올라간다 (열쇠는 비공개 저장소 git-crypt-keys)
+CLAUDE.md filter=git-crypt diff=git-crypt
+**/CLAUDE.md filter=git-crypt diff=git-crypt
+.claude/** filter=git-crypt diff=git-crypt

@@ -104,53 +104,50 @@ InternImage/           # InternImage segmentation model tree (incl. ops_dcnv3 CU
 
 ### Dataset & data bundle
 
-The dataset — **SEED-MAP** — is 12,828 satellite images at 768×768 (8,979 train /
-1,282 validation / 2,567 test) with eleven lane marking classes. Nine are evaluated
-(`guiding_line` and `safety_zone` are excluded, as they don't admit a clean linestring
-representation). Annotations are consolidated (duplicates collapsed, fragments chained)
-before evaluation. The raw dataset is released separately at
-<https://github.com/rilab314/SatelliteLaneDataset2024>.
+The dataset — **SEED-MAP** — is a set of 768×768 satellite tiles of Incheon and Seoul with
+eleven lane marking classes. Nine are evaluated (`guiding_line` and `safety_zone` are excluded,
+as they don't admit a clean linestring representation). The raw release (v1.0) is at
+<https://github.com/rilab314/SatelliteLaneDataset2024>. The experiments use **SEED-MAP v1.2**:
+12,654 tiles (8,979 train / 1,218 validation / 2,457 test), one polyline per lane, with the
+validation/test tiles that overlap an earlier split and the polylines lying outside their tile
+removed. SEED-MAP v1.2 is released as a separate archive, **`SEED_MAP_v1.2.zip`**
+([download](https://1drv.ms/u/c/f3539410ca672e92/IQBMZAHIMd_6TLzjPtbBOhVAAYkR_aCEjl0rnjZxO5CMHDI?e=lX5Dnh), 15.4 GB).
 
-For reproducing this paper, everything the pipeline reads and writes lives under one
-folder, published as **`2026_LaneStitch_deploy.zip`**
-([download](https://1drv.ms/u/c/f3539410ca672e92/IQBqRJCvBWj3Spdz6dt4qSBlAeWIO6KybeN_EDRcapP9LbY?e=Kz1iIs)).
-Unpack it and point `config.DATA_ROOT` at it:
+Everything the experiments read lives under one folder, published as
+**`2026_LaneStitch_deploy_v2.zip`**
+([download](https://1drv.ms/u/c/f3539410ca672e92/IQAl6km8xRdHRJLkIxyBSJufARillnxBT3EvMkif5AraX9g?e=cIh0yM),
+9.3 GB). Unpack it and point `config.DATA_ROOT` at it:
 
 ```
 DATA_ROOT/
   ade20k/                           ADE20K semantic-seg dataset — images + mIoU GT
-    images/{training,validation,test}/*.png
-    annotations/{training,validation,test}/*.png       # index labels, pixel = class_id + 1
-    color_annotations/{training,validation,test}/*.png # color visualization labels
+    images/{validation,test}/*.png
+    annotations/{validation,test}/*.png        # index labels, pixel = class_id + 1
+    color_annotations/{validation,test}/*.png  # color visualization labels
 
   coco/                             COCO instance-seg dataset — object F1 GT
-    annotations/instances_{train,validation,test}2017.json
-    class_counts.csv                                   # instances per split and class
-
-  SEED_MAP_v1.1/                    SEED vector source (one polyline per lane)
-    image/*.png  label/*.json  dataset.json            # 12828 images, per-split basename lists
+    annotations/instances_{validation,test}2017.json        # consolidated GT
+    annotations/instances_{validation,test}2017_v1_0.json   # original fragmented GT
+    class_counts.csv                                        # instances per split and class
+    {val2017,test2017}/                                     # empty; images are in ade20k/images
 
   Internimage/  mask2former/        <model>/{pred_val,pred_test}/*.png + checkpoint/
-  results/                          RESULT_DIR — prediction JSON, CSV, Tables, Figures
+  gsd_preds/x{2,3,4}/pred_test/     segmentation of the reduced-resolution test tiles
+  meta/                             per-image metadata (image_meta.csv, ...)
+  results/20260908-1/               reference numbers of the manuscript (CSV only)
 ```
 
-The archive holds five top-level folders (~35 GB unpacked):
+The bundle holds the validation and test splits only — everything the stitching pipeline,
+the evaluation, the tables and the figures read — plus the weights of the three segmentation
+models. The training split is needed only to retrain the segmentation models: download
+SEED-MAP v1.2, place `SEED_MAP_v1.2/` under `DATA_ROOT` and build it (§5.1).
 
-- **`ade20k/`** — satellite images + semantic-seg GT (index labels for mIoU, plus color labels).
-- **`coco/`** — COCO instance-seg GT (JSON only) for object-level F1; images come from `ade20k/images`.
-- **`SEED_MAP_v1.1/`** — the merged SEED vector source both datasets are built from.
-- **`Internimage/`, `mask2former/`** — per-model segmentation predictions (`pred_val`/`pred_test`) and checkpoints.
-- **`results/`** — output folder for prediction JSON, CSVs, Tables, and Figures.
-
-Both datasets are shipped ready to use, so **nothing has to be built to reproduce the
-results**. They are derived from the SEED vector source: `dataprep/build_dataset.py`
-converts `SEED_MAP_v1.1` into the ADE20K and COCO formats above (§5.1). The COCO part ships
-annotations only — the pipeline reads its images from `ade20k/images`.
+Run new experiments in a fresh run folder (`python experiment/new_run.py --apply`) and compare
+against `results/20260908-1/Tables/*.csv`. See the bundle's own `README.md` for details.
 
 `config.image_dir / label_dir / color_label_dir / coco_anno_path / coco_image_dir` map a
 split to the paths above; every script uses those helpers, so there is exactly one copy of
 each label/GT and relocating `DATA_ROOT` only touches `config.py`.
-See the bundle's own `README.md` for the details of the SEED revisions.
 
 ### Quick start — test the stitching algorithm only
 
@@ -237,8 +234,9 @@ Key fields:
 | `DATA_ROOT`        | unpacked data bundle — the only path you must set |
 | `DATASET_PATH`     | ADE20K dataset (`DATA_ROOT/ade20k`) |
 | `COCO_PATH`        | COCO dataset (`DATA_ROOT/coco`) |
-| `SEED_SOURCE_PATH` | SEED vector source the build converts (`DATA_ROOT/SEED_MAP_v1.1`) |
-| `RESULT_DIR`       | output folder name (`results`) — change it per run to keep runs apart |
+| `SEED_SOURCE_PATH` | SEED vector source the build converts (`DATA_ROOT/SEED_MAP_v1.2`) |
+| `RESULT_ROOT_DIR`  | parent folder holding every run (`results`) |
+| `RUN_ID`           | this run's folder (`yyyymmdd-n`) — the only field to change per run; `python experiment/new_run.py --apply` allocates the next one |
 | `EVAL_SPLITS`      | splits to evaluate (`validation`, `test`) |
 
 Class metadata (`METAINFO`, `EXCLUDE_IDS`, `EVAL_CLASS_IDS`, …), the object-metric config
@@ -254,7 +252,7 @@ All commands run from `src/`.
 ### 5.1 Build the datasets (optional — the bundle already ships them)
 
 ```bash
-python dataprep/build_dataset.py               # SEED_MAP_v1.1 -> ade20k/ + coco/
+python dataprep/build_dataset.py               # SEED_MAP_v1.2 -> ade20k/ + coco/
 #   --split validation test     # only some splits
 #   --skip images               # regenerate labels/color/coco only (e.g. after a rule change)
 #   --coco-images               # also fill coco/{split}2017 with images (stand-alone COCO tree)
@@ -262,19 +260,17 @@ python dataprep/build_dataset.py               # SEED_MAP_v1.1 -> ade20k/ + coco
 
 This is a pure format conversion: it rasterizes the ADE20K index + color labels and encodes
 the lane instances into COCO RLE (writing `class_counts.csv` at the end). No geometry is
-modified — the SEED source already holds one polyline per lane. Rebuilding `ade20k/` this way
-gives slightly different label PNGs than the ones shipped in the bundle (see the bundle's
-`README.md`); the COCO instance GT is reproduced exactly.
+modified — the SEED source already holds one polyline per lane. The validation and test
+files shipped in the bundle were built the same way from SEED-MAP v1.2.
 
-The merged SEED source itself is produced from the raw SEED release by
-`dataprep/merge_annotation.py` (deduplicate → trim overlaps → chain fragments, then write the
-result back in the SEED format). The bundle ships the merged revision, so this step only has
-to run when the raw release changes:
+SEED-MAP v1.2 itself is produced from the raw release in two steps. Only the result is
+released, so these steps have to run only when the raw release changes:
 
 ```bash
-python dataprep/merge_annotation.py --src <raw SEED dir> --dst <merged SEED dir>
-#   --jobs 14        # worker processes (default: half the cores)
-#   --count-only     # just report the raw vs merged lane counts
+# v1.0 -> v1.1: deduplicate, trim overlaps, chain fragments (one polyline per lane)
+python dataprep/merge_annotation.py --src <raw SEED dir> --dst <merged SEED dir> --jobs 5
+# v1.1 -> v1.2: drop validation/test tiles overlapping an earlier split and off-tile polylines
+python dataprep/build_seed_v12.py --jobs 5
 ```
 
 ### 5.2 Segmentation inference → `<model>/pred_val`, `<model>/pred_test`

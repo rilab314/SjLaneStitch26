@@ -11,3 +11,4 @@ config.py
 assets/
 manuscript_*
 FILTER_*
+docs/

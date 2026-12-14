@@ -25,9 +25,10 @@ import os
 import sys
 import argparse
 
-# add the InternImage segmentation toolkit (custom backbone/dataset, ops_dcnv3) to the import path
-_PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_SEG_DIR = os.path.join(_PROJ, 'InternImage', 'segmentation')
+# add the InternImage segmentation toolkit (custom backbone/dataset, ops_dcnv3) to the import path.
+# The toolkit sits at the repository root, one level above src/.
+_REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_SEG_DIR = os.path.join(_REPO, 'InternImage', 'segmentation')
 sys.path.insert(0, _SEG_DIR)
 
 import numpy as np
@@ -76,6 +77,9 @@ def main():
     ap.add_argument('--model', default='internimage_large', choices=list(MODELS))
     ap.add_argument('--splits', nargs='+', default=None, help='default: config.EVAL_SPLITS')
     ap.add_argument('--overwrite', action='store_true')
+    ap.add_argument('--image-dir', help='input image folder override, {split} allowed '
+                                        '(GSD study: DATA_ROOT/gsd_inputs/x<factor>/{split})')
+    ap.add_argument('--out-dir', help='prediction folder override, {split} allowed')
     ap.add_argument('--validate', action='store_true',
                     help='Instead of only inferring, validate pixel agreement against the existing prediction/')
     args = ap.parse_args()
@@ -85,7 +89,8 @@ def main():
     if args.validate:
         infer_common.validate_against_existing(infer_fn, out_dir, CLASS_OFFSET)
         return
-    infer_common.run_inference(infer_fn, out_dir, args.splits, CLASS_OFFSET, args.overwrite)
+    infer_common.run_inference(infer_fn, out_dir, args.splits, CLASS_OFFSET, args.overwrite,
+                               image_dir=args.image_dir, out_dir=args.out_dir)
 
 
 if __name__ == '__main__':

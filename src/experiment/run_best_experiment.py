@@ -37,7 +37,7 @@ def main():
         config.thickness, config.sample_stride, config.extend_len,
         int(round(config.turn_penalty)),
         args.split,
-        visualize=args.visualize, run_idx=1, total_runs=1)
+        visualize=args.visualize, run_idx=1, total_runs=1, class_extends=config.class_extends)
 
 
 if __name__ == "__main__":

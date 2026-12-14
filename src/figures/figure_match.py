@@ -1,6 +1,6 @@
 """Shared module for prediction strand <-> GT mask IoU matching (TP/FP/FN) and matching-panel rendering.
 
-Shared by figure_7 (all-class combined panel) and figure_8 (per-class).
+Shared by figure_9 (baseline comparison), figure_10 (all-class combined panel) and figure_11 (per-cause).
 Matching: within the same image and same class, greedily 1:1 matches prediction masks (thickness render)
 and GT masks by IoU (IoU >= IOU_THR = cfg.F1_IOUS[0] = 0.5, the same operating point as the tables).
 TP = matched prediction, FP = unmatched prediction, FN = unmatched GT.

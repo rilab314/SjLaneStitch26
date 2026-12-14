@@ -184,7 +184,7 @@ def evaluate_f1_per_class(gt_json: str, pred_json: str) -> Dict[int, Dict[str, f
     descending-IoU greedy order this equals matching each threshold separately).
     Per class over the whole split: precision = matched/n_pred, recall = matched/n_gt,
     F1 = 2PR/(P+R). Returns {class_id: {n_gt, n_pred, 'F1@0.5': ..}}."""
-    gt_idx = group_anns_by_image_class(load_json(_get_selected_annotation(gt_json))["annotations"])
+    gt_idx = group_anns_by_image_class(load_json(selected_annotation_path(gt_json))["annotations"])
     data = load_json(pred_json)
     pred_idx = group_anns_by_image_class(data["annotations"] if isinstance(data, dict) else data)
     counts = {cid: {"n_gt": 0, "n_pred": 0, "matched": {iou: 0 for iou in cfg.F1_IOUS}}
@@ -237,20 +237,28 @@ def iou_matrix(prs, gts) -> np.ndarray:
 
 def greedy_match(iou, thr):
     """Greedily 1:1-match pairs with IoU>=thr in descending-IoU order; return the matched IoUs."""
+    return [value for value, _, _ in greedy_match_pairs(iou, thr)]
+
+
+def greedy_match_pairs(iou, thr):
+    """The same greedy 1:1 matching, as (IoU, pred index, GT index) triples.
+
+    Geometry metrics (Chamfer distance) need to know *which* pair was matched, not only its IoU,
+    and must use the identical matching as the object F1 or the two disagree about what a TP is."""
     nP, nG = iou.shape
     pairs = sorted(((iou[i, j], i, j) for i in range(nP) for j in range(nG)
                     if iou[i, j] >= thr), reverse=True)
-    used_p, used_g, ious = set(), set(), []
+    used_p, used_g, matched = set(), set(), []
     for v, i, j in pairs:
         if i in used_p or j in used_g:
             continue
         used_p.add(i)
         used_g.add(j)
-        ious.append(v)
-    return ious
+        matched.append((v, i, j))
+    return matched
 
 
-def _get_selected_annotation(gt_json: str) -> str:
+def selected_annotation_path(gt_json: str) -> str:
     # A separate cache per GT file (..._selected.json). Since val/test GT are in the same folder (RESULT_PATH),
     # using a fixed name would cause cache collisions between splits.
     root, ext = os.path.splitext(gt_json)

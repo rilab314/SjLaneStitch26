@@ -1,7 +1,11 @@
-"""Table 5 — parameter impact (ablation).
+"""Table V — tracing parameter ablation.
 
-Columns: sample_stride | extend_len | turn_penalty | Instances | F1@0.5 | mIoU
-Best model, merge×1, thickness=3 fixed. Sensitivity per sample_stride/extend_len/turn_penalty combination.
+Columns: Stride (px) | Extension (px) | Turn penalty | Instances | F1@0.5 | mIoU
+Best model, merge×1, thickness=3 fixed. Full 2×2×2 grid of two values per parameter (GRID),
+eight rows. The wider sweep (extension 30 px, turn penalty 3) is not reported: extension 30 only
+repeats the trend of 20, and penalty 3 ties with 5 (author decision 2026-09-21). Sweep rows that
+override the extension of one class (`class_extends`) are left out: the paper uses one extension
+length for every class (author decision 2026-09-16).
 Source: total_performance.csv.
 """
 import os
@@ -15,8 +19,12 @@ import config as cfg
 import table_common as tc
 
 PARAMS = ["sample_strides", "extend_lens", "turn_penalties"]
-RENAME = {"sample_strides": "sample_stride", "extend_lens": "extend_len",
-          "turn_penalties": "turn_penalty", "instances": "Instances"}
+# Column names as they appear in the manuscript (plain words, not code variable names).
+RENAME = {"sample_strides": "Stride (px)", "extend_lens": "Extension (px)",
+          "turn_penalties": "Turn penalty", "instances": "Instances"}
+OUT_ORDER = ["sample_strides", "extend_lens", "turn_penalties"]
+# Values reported per parameter (full grid over these = 8 rows).
+GRID = {"sample_strides": (5, 10), "extend_lens": (10, 20), "turn_penalties": (0, 5)}
 
 
 class Table5Builder:
@@ -30,10 +38,22 @@ class Table5Builder:
         combo = tc.best_combo(self.df)
         mask = ((self.df["model_name"] == combo["model_name"]) &
                 (self.df["merge_count"] == tc.MERGE_COUNT) &
-                (self.df["instances"] > 0))
-        sub = self.df[mask].sort_values(PARAMS).reset_index(drop=True)
-        result = sub[PARAMS + ["instances", cfg.F1_PRIMARY, "mIoU"]].copy()
-        result[PARAMS + ["instances"]] = result[PARAMS + ["instances"]].astype(int)
+                (self.df["instances"] > 0) &
+                (self.df["class_extends"].fillna("") == ""))   # no per-class extension override
+        for param, values in GRID.items():
+            mask &= self.df[param].isin(values)
+        sub = self.df[mask].copy()
+        expected = 1
+        for values in GRID.values():
+            expected *= len(values)
+        if len(sub) != expected:
+            raise RuntimeError(f"expected {expected} grid rows, found {len(sub)}")
+        missing = [p for p in PARAMS if combo[p] not in GRID[p]]
+        if missing:
+            raise RuntimeError(f"best combo value not in GRID for {missing}")
+        sub = sub.sort_values(OUT_ORDER).reset_index(drop=True)
+        result = sub[OUT_ORDER + ["instances", cfg.F1_PRIMARY, "mIoU"]].copy()
+        result[OUT_ORDER + ["instances"]] = result[OUT_ORDER + ["instances"]].astype(int)
         result[cfg.F1_PRIMARY] = result[cfg.F1_PRIMARY].map(tc.pct)
         result["mIoU"] = result["mIoU"].map(tc.pct)
         result = result.rename(columns=RENAME)

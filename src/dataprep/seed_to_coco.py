@@ -17,13 +17,13 @@ from typing import List
 
 import cv2
 import numpy as np
-from pycocotools import mask as maskUtils
 from tqdm import tqdm
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import _bootstrap  # noqa: F401  # registers core/tables/figures on sys.path
 import config as cfg
 import seed_label
+from util import polyline_rle
 
 
 class CocoInstanceBuilder:
@@ -77,25 +77,11 @@ def make_image_entry(base: str, shape) -> dict:
 def make_annotation(points: np.ndarray, category_id: int, image_id: str, shape,
                     thickness: int) -> dict:
     """COCO annotations[] entry holding the polyline band as an RLE mask (None if empty)."""
-    rle = encode_polyline(points, shape, thickness)
+    rle = polyline_rle(points, shape, thickness)
     if rle is None:
         return None
     return {'image_id': image_id, 'category_id': category_id,
             'segmentation': rle, 'score': 1.0}
-
-
-def encode_polyline(points: np.ndarray, shape, thickness: int) -> dict:
-    """Draw the polyline with the given thickness and RLE-encode it (None if nothing is drawn)."""
-    height, width = shape
-    mask = np.zeros((height, width), dtype=np.uint8)
-    polyline = np.rint(points).astype(np.int32).reshape((-1, 1, 2))
-    cv2.polylines(mask, [polyline], isClosed=False, color=1, thickness=thickness)
-    if mask.sum() == 0:
-        return None
-    rle = maskUtils.encode(np.asfortranarray(mask))
-    if isinstance(rle['counts'], bytes):
-        rle['counts'] = rle['counts'].decode('utf-8')
-    return rle
 
 
 def save_coco(coco_path: str, images: list, annotations: list):

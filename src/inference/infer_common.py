@@ -44,29 +44,36 @@ def colorize(seg, class_offset=0):
     return out
 
 
-def run_inference(infer_fn, model_out_dir, splits=None, class_offset=0, overwrite=False):
+def run_inference(infer_fn, model_out_dir, splits=None, class_offset=0, overwrite=False,
+                  image_dir=None, out_dir=None):
     """Infer original images per split and save the pure color masks to pred_val/pred_test.
 
-    infer_fn(img_path) -> HxW class index map (np.ndarray)."""
+    infer_fn(img_path) -> HxW class index map (np.ndarray).
+    image_dir/out_dir override the dataset input and the prediction folder, which is what the GSD
+    sensitivity study needs: the same weights run over the downsample-restore tiles of
+    DATA_ROOT/gsd_inputs/x<factor>/<split> and write somewhere other than pred_val/pred_test.
+    Both accept a {split} placeholder."""
     splits = splits or cfg.EVAL_SPLITS
     for split in splits:
-        out_dir = cfg.pred_path(model_out_dir, split)
-        os.makedirs(out_dir, exist_ok=True)
+        target = out_dir.format(split=split) if out_dir else cfg.pred_path(model_out_dir, split)
+        source = image_dir.format(split=split) if image_dir else cfg.image_dir(split)
+        os.makedirs(target, exist_ok=True)
         bases = split_basenames(split)
         made = skipped = missing = 0
         for b in tqdm(bases, desc=f'infer[{split}]'):
-            dst = os.path.join(out_dir, b + '.png')
+            dst = os.path.join(target, b + '.png')
             if os.path.exists(dst) and not overwrite:
                 skipped += 1
                 continue
-            img_path = os.path.join(cfg.image_dir(split), b + '.png')
+            img_path = os.path.join(source, b + '.png')
             if not os.path.exists(img_path):
                 missing += 1
                 continue
             seg = infer_fn(img_path)
             cv2.imwrite(dst, colorize(seg, class_offset))
             made += 1
-        print(f'[infer] split={split}: saved {made}, skipped(existing) {skipped}, missing images {missing} -> {out_dir}')
+        print(f'[infer] split={split}: saved {made}, skipped(existing) {skipped}, '
+              f'missing images {missing} -> {target}')
 
 
 def validate_against_existing(infer_fn, model_out_dir, class_offset=0, split='validation',

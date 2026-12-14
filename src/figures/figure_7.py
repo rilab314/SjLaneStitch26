@@ -1,109 +1,96 @@
-"""Figure 7 — original vs GT vs segmentation vs final vs TP/FP/FN (headline qualitative, 1x5 horizontal collage).
+"""Figure 7 — merging: extrapolation intersection + parallel rejection + serial chaining (1x3 horizontal collage).
 
-Panels: (a) original | (b) original + GT linestring (endpoint dots) | (c) original + segmentation mask (opaque)
-      | (d) original + final vector linestring (endpoint dots) | (e) original + TP (green)/FP (red)/FN (blue) matching.
-Measures per-frame F1@0.5 and mIoU (computed only over valid classes where objects exist), splits into the 4 groups
-below, and saves per folder.
-Filename {coord}_{F1}_{mIoU}.png (metrics are % x 10 as integers, e.g. F1 42.3/mIoU 24.5 -> _423_245).
-Groups are matched in listed order (saved to the first matching group; thresholds calibrated on the
-validation frame F1@0.5/mIoU distribution -> 239/50/126/237 of 1273 evaluable frames):
-  HF1_HIoU: F1>60 AND mIoU>50 | HF1_LIoU: F1 > mIoU+20
-  LF1_HIoU: F1 < mIoU-10      | LF1_LIoU: F1<25 AND mIoU<30
+Panels: (a) refined fragment bodies drawn over the satellite image (so the broken state is visible
+      against the road) | (b) bodies + outward endpoint extrapolation (light gray), on white |
+      (c) serially connected final result, on white.
+
+The body text (Sec. III-D) claims fragments are chained into one correct lane while parallel
+duplicates are rejected. A frame only qualifies when real chaining and a real parallel rejection
+both happen AND the final merged result is itself a clean match to GT -- otherwise panel (c) would
+show fragments joined into the wrong shape (plan §9.3 Fig. 7).
 """
 import os
 import sys
 
-import cv2
-import numpy as np
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import _bootstrap  # noqa: F401  # registers core/tables/figures on sys.path
 
-import config as cfg
 import figure_render as fr
 import figure_metrics as fm
-import figure_match as fmatch
 from figure_base import FigureGenerator
-from evaluator import to_label_index_image, json_to_label_image
+from lane_stitcher import bodies_parallel
 
 
-class SegVsMergeFigure(FigureGenerator):
-    """Splits into 4 groups (high/low F1 x high/low IoU) by frame F1@0.5/mIoU combination and saves them."""
+class MergingFigure(FigureGenerator):
+    """Shows fragments before merge | extrapolation | after merge as a 1x3 collage (end-to-end chaining and avoiding parallel mis-merges)."""
 
     name = "Figure_7"
+    cls = fm.CENTER_LINE_ID
+    ext_color = (153, 136, 119)   # LightSlateGray (BGR) — light blue-gray, does not clash with any class render color
+    min_joined = 3
+    f1_min = 0.45   # the chained result must itself be a clean match to GT, not just busy
 
-    def __init__(self):
-        super().__init__()
-        self.label_dir = cfg.label_dir("validation")
-
-    def save_if_match(self, path):
-        image_id = os.path.basename(path)[:-4]
+    def build_figure(self, image_id, path):
         stage = self._detector.stage_linestrings(
             path, do_merge=True, merge_iters=self._detector.num_merges)
+        joined = fm.measure_merge(stage)["joined"]
+        if joined < self.min_joined:
+            return None
+        self._detector._img_shape = stage["img_shape"]
+        if self.count_parallel_rejections(stage["refined"]) < 1:
+            return None
         final = self.final_merge(stage)
         pred_anns = self._detector.convert_to_json(final, image_id)
         f1 = fm.measure_frame_f1(self.gt_annotations(image_id), pred_anns)
-        miou = self.frame_miou(image_id, pred_anns)
-        if f1 is None or miou is None:
-            return False
-        group = self._group(f1 * 100, miou * 100)
-        if group is None:
-            return False
-        out_dir = os.path.join(self._out_dir, group)
-        os.makedirs(out_dir, exist_ok=True)
-        name = f"{image_id}_{round(f1 * 1000)}_{round(miou * 1000)}.png"
-        cv2.imwrite(os.path.join(out_dir, name), self.compose(stage, final, image_id))
-        return True
-
-    def _group(self, f1, miou):
-        """Determines the group from the F1@0.5/mIoU (%) combination (matched in listed order, None if none apply)."""
-        if f1 > 60 and miou > 50:
-            return "HF1_HIoU"
-        if f1 > miou + 20:
-            return "HF1_LIoU"
-        if f1 < miou - 10:
-            return "LF1_HIoU"
-        if f1 < 25 and miou < 30:
-            return "LF1_LIoU"
-        return None
-
-    def frame_miou(self, image_id, pred_anns):
-        """Frame mIoU (averaged only over valid classes where objects exist). Same method as evaluate_miou_json."""
-        label_file = os.path.join(self.label_dir, f"{image_id}.png")
-        gt_label = to_label_index_image(cv2.imread(label_file, cv2.IMREAD_UNCHANGED), True)
-        if gt_label is None:
+        if f1 is None or f1 < self.f1_min:
             return None
-        h, w = gt_label.shape
-        ann_idx = {image_id: [a for a in pred_anns
-                              if int(a.get("category_id", 0)) not in cfg.EXCLUDE_IDS]}
-        pred_label = json_to_label_image(ann_idx, h, w, label_file)
-        ious = []
-        for cid in cfg.EVAL_CLASS_IDS:
-            union = int(np.sum((gt_label == cid) | (pred_label == cid)))
-            if union:
-                ious.append(int(np.sum((gt_label == cid) & (pred_label == cid))) / union)
-        return float(np.mean(ious)) if ious else None
+        return self.compose(stage), f"_{joined}", joined
 
-    def compose(self, stage, final, image_id):
-        """Combines the five panels original | GT | segmentation (opaque) | final vector | TP/FP/FN horizontally with black gaps."""
-        image = stage["image"]
-        gt = fr.draw_strands(image.copy(), self._gt_strands(stage, image_id), dots=True)
-        seg = fr.overlay_segmentation(image, stage["pred_img"], cfg.EXCLUDE_IDS, alpha=1.0)
-        pred = fr.draw_strands(image.copy(), final, dots=True)
-        tpfpfn = fmatch.tpfpfn_panel(self._detector, image, final, self.gt_annotations(image_id))
-        return fr.concat_horizontal([image.copy(), gt, seg, pred, tpfpfn])
+    def count_parallel_rejections(self, refined):
+        """Number of center_line pairs that would be rejected as parallel double lines during merging (the key scene of figure 7)."""
+        group = self.center_candidates(refined)
+        if len(group) < 2:
+            return 0
+        by_id = {strand.id: strand for strand in group}
+        return sum(self._rejections_from(strand, group, by_id) for strand in group)
 
-    def _gt_strands(self, stage, image_id):
-        """Vectorizes the GT color annotation image the same way as predictions to obtain GT linestrings."""
-        gt_path = os.path.join(cfg.color_label_dir("validation"), f"{image_id}.png")
-        gt_img = cv2.imread(gt_path)
-        if gt_img is None:
-            return []
-        self._detector._img_shape = stage["img_shape"]
-        self._detector._id_count = self._detector.id_offset
-        strands, _ = self._detector.extract_lines(gt_img, image_id)
-        return strands
+    def center_candidates(self, refined):
+        """List of center_line candidates that have extension endpoints."""
+        return [s for s in refined if s.class_id == self.cls
+                and s.points is not None and len(s.points) >= 2 and s.ext_points is not None]
+
+    def _rejections_from(self, strand, group, by_id):
+        """Number of candidates overlapping strand whose bodies are parallel (counts only the larger-id side to avoid duplicates)."""
+        detector = self._detector
+        count = 0
+        for other_id in detector._find_overlap(group, strand):
+            other = by_id.get(int(other_id))
+            if other is None or other.id <= strand.id:
+                continue
+            if bodies_parallel(strand.points, other.points,
+                               detector.parallel_overlap, detector.parallel_lateral):
+                count += 1
+        return count
+
+    def compose(self, stage):
+        """Combines the three panels before merge (over the image) | extrapolation | after merge horizontally."""
+        height, width = stage["img_shape"]
+        refined = stage["refined"]
+        final = self._detector._smoothed_copies(self.final_merge(stage))
+        panels = [
+            fr.draw_strands(stage["image"].copy(), refined, dots=True),   # (a) over the satellite image
+            self.extension_panel(refined, height, width),
+            fr.draw_strands(fr.make_white_canvas(height, width), final, dots=True),
+        ]
+        return fr.concat_horizontal(panels)
+
+    def extension_panel(self, refined, height, width):
+        """(b) On top of the fragment bodies (class color + endpoint dots), draws only the outward endpoint extrapolation as light-gray lines."""
+        canvas = fr.draw_strands(fr.make_white_canvas(height, width), refined, dots=True)
+        for strand in refined:
+            fr.draw_extension(canvas, strand.ext_points, strand.src_range, self.ext_color)
+        return canvas
 
 
 if __name__ == "__main__":
-    SegVsMergeFigure().run()
+    MergingFigure().run()

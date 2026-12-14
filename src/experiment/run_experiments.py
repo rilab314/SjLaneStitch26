@@ -10,9 +10,25 @@ import _bootstrap  # noqa: F401  # registers core/tables/figures on sys.path
 import config as cfg
 from lane_stitcher import LaneStitcher
 from evaluator import evaluate_all, evaluate_f1, _filename_to_merge_count, _order_eval_columns
+from util import find_model_paths
+from stitch_config import param_dir_name, parse_class_extends, select_best_row, CLASS_EXTEND_KEY
 
 
 BEST_MODEL = cfg.BEST_MODEL   # Swin-L backbone, best F1 model. Only this model gets the full parameter sweep
+
+
+# Per-class extension sweep, run after the shared grid at its winning (stride, extend, turn):
+# no_parking_stopping_line (class 7) is the one class whose merges bridge side streets, so it
+# alone is tried at other reaches. This is a sensitivity experiment for Table V only: the
+# reported configuration uses one extension length for every class (the gains measured were
+# within 0.05 F1 points), so select_best_row never picks one of these rows.
+CLASS_EXTEND_CLASS = 7
+CLASS_EXTEND_LENS = [8, 10, 12, 15]
+
+
+def class_extend_specs(shared_extend):
+    """The cext specs of the per-class sweep, skipping the one equal to the shared length."""
+    return [f"{CLASS_EXTEND_CLASS}:{n}" for n in CLASS_EXTEND_LENS if n != shared_extend]
 
 
 def run_experiments(splits, visualize=True):
@@ -36,7 +52,7 @@ def run_experiments(splits, visualize=True):
     # test applies those optimal parameters as-is and is evaluated only once each.
     run_val = 'validation' in splits
     run_test = 'test' in splits
-    total_runs = (len(combos) + len(other_paths) if run_val else 0) + \
+    total_runs = (len(combos) + len(CLASS_EXTEND_LENS) + len(other_paths) if run_val else 0) + \
                  (1 + len(other_paths) if run_test else 0)
     print(f"Total Experiments: {total_runs}  (splits={list(splits)}; "
           f"val={'sweep%d+rest%d' % (len(combos), len(other_paths)) if run_val else 'skip'}, "
@@ -51,47 +67,57 @@ def run_experiments(splits, visualize=True):
             run_single_experiment(best_path, best_name, thicknesses, s, e, tp,
                                   'validation', visualize, run_idx, total_runs)
         find_best_model_and_params()  # emit total_performance.csv (=val columns) from the validation sweep results
-        bs, be, btp = _best_param_combo(best_short)
-        print(f"\nBest model ({BEST_MODEL}) optimal parameters (validation): stride={bs}, extend={be}, turn={btp}")
+        bs, be, btp, _ = _best_param_combo(best_short)
+        for cext in class_extend_specs(be):   # per-class extension of class 7 at the winning grid point
+            run_idx += 1
+            run_single_experiment(best_path, best_name, thicknesses, bs, be, btp,
+                                  'validation', visualize, run_idx, total_runs, class_extends=cext)
+        find_best_model_and_params()
+        bs, be, btp, bcext = _best_param_combo(best_short)
+        print(f"\nBest model ({BEST_MODEL}) optimal parameters (validation): stride={bs}, extend={be}, "
+              f"turn={btp}, cext={bcext or '-'}")
         for p in other_paths:
             run_idx += 1
             run_single_experiment(p, os.path.basename(p), thicknesses, bs, be, btp,
-                                  'validation', visualize, run_idx, total_runs)
+                                  'validation', visualize, run_idx, total_runs, class_extends=bcext)
         find_best_model_and_params()  # rewrite total_performance.csv including the other models
 
     # 2) [test] read the validation-optimal parameters from total_performance.csv and evaluate all models once each.
     #    (test applies the val-optimal values without a sweep -> avoids tuning on the test set)
     if run_test:
         try:
-            bs, be, btp = _best_param_combo(best_short)
+            bs, be, btp, bcext = _best_param_combo(best_short)
         except (FileNotFoundError, ValueError, KeyError):
             print(f"Error: the validation total_performance.csv ({cfg.mcol(cfg.F1_PRIMARY, 'validation')}) "
                   "required for test evaluation is missing. "
                   "Run validation first with '--split validation' (or without specifying a split).")
             return
-        print(f"\ntest evaluation parameters (validation-optimal): stride={bs}, extend={be}, turn={btp}")
+        print(f"\ntest evaluation parameters (validation-optimal): stride={bs}, extend={be}, turn={btp}, "
+              f"cext={bcext or '-'}")
         for p in [best_path] + other_paths:
             run_idx += 1
             run_single_experiment(p, os.path.basename(p), thicknesses, bs, be, btp,
-                                  'test', visualize, run_idx, total_runs)
+                                  'test', visualize, run_idx, total_runs, class_extends=bcext)
         find_best_model_and_params()  # add test columns to total_performance.csv
 
     print("\nAll experiments completed.")
 
 
 def _best_param_combo(model_name_short):
-    """(stride, extend, turn) of the row with the highest F1(val) for the given model in total_performance.csv."""
+    """(stride, extend, turn, class_extends) of the highest-F1(val) row of the given model in
+    total_performance.csv, among the rows without a per-class override (class_extends is always
+    '' here and is returned only so the callers stay explicit about it)."""
     tp_path = os.path.join(cfg.RESULT_PATH, "total_performance.csv")
     df = pd.read_csv(tp_path)
     df = df[df["model_name"] == model_name_short]
     metric = cfg.primary_metric_col(df.columns)  # e.g. 'F1@0.5(val)'
-    best = df.loc[df[metric].idxmax()]
-    return int(best["sample_strides"]), int(best["extend_lens"]), int(best["turn_penalties"])
+    best = select_best_row(df, metric)
+    return int(best["sample_strides"]), int(best["extend_lens"]), int(best["turn_penalties"]), ''
 
 
 def run_single_experiment(model_path, model_name, t, s, e, tp, split,
-                          visualize=True, run_idx=1, total_runs=1):
-    param_name = f"thick={t},stride={s},extend={e},turn={tp}"
+                          visualize=True, run_idx=1, total_runs=1, class_extends=''):
+    param_name = param_dir_name(t, s, e, tp, class_extends)
     result_path = os.path.join(cfg.split_result_path(split), model_name, param_name)
     os.makedirs(result_path, exist_ok=True)
 
@@ -110,6 +136,7 @@ def run_single_experiment(model_path, model_name, t, s, e, tp, split,
         extend_len=e,
         visualize=visualize,
         split=split,
+        class_extend_lens=parse_class_extends(class_extends),
     )
     detector.turn_penalty = tp  # override the class attribute (not a constructor arg) on the instance
     # param_name is shown in the banner above, so omit it from desc -> more room for the progress bar
@@ -186,20 +213,6 @@ def _reeval_f1_only(coco_gt_json, result_path, split):
     return True
 
 
-def find_model_paths(data_root):
-    """Collect directories that contain a model prediction folder (pred_val) as model paths."""
-    val_pred = cfg.pred_dirname('validation')
-    model_paths = []
-    for root, dirs, files in os.walk(data_root):
-        if val_pred in dirs:
-            model_paths.append(root)
-
-    print(f"Found {len(model_paths)} models:")
-    for m in model_paths:
-        print(f" - {os.path.basename(m)}")
-    return model_paths
-
-
 def find_best_model_and_params():
     """Gather eval_result.csv (with val/test columns) from all param folders and rewrite total_performance.csv.
     After a validation run only the val columns are filled; after a test run the test columns are filled too."""
@@ -213,7 +226,8 @@ def find_best_model_and_params():
 
     merged_df = pd.concat([parse_single_csv(f) for f in csv_files], ignore_index=True)
     merged_df = merged_df.sort_values(
-        by=['model_name', 'sample_strides', 'extend_lens', 'turn_penalties', 'thicknesses', 'merge_count'])
+        by=['model_name', 'sample_strides', 'extend_lens', 'turn_penalties', 'class_extends',
+            'thicknesses', 'merge_count'])
     merged_df = _order_total_columns(merged_df)
 
     save_path = os.path.join(cfg.RESULT_PATH, "total_performance.csv")
@@ -229,7 +243,8 @@ def find_best_model_and_params():
 
 def _order_total_columns(df):
     """Column order: metadata -> metrics (split=val->test, in instances/F1/mIoU order). Round and cast types."""
-    meta = ['model_name', 'merge_count', 'thicknesses', 'sample_strides', 'extend_lens', 'turn_penalties']
+    meta = ['model_name', 'merge_count', 'thicknesses', 'sample_strides', 'extend_lens',
+            'turn_penalties', 'class_extends']
     metrics = ['instances', *cfg.F1_METRICS, 'mIoU']
     metric_cols = [f'{m}({l})' for l in ('val', 'test') for m in metrics if f'{m}({l})' in df.columns]
     for c in metric_cols:
@@ -256,10 +271,11 @@ def parse_single_csv(file_path):
     df['sample_strides'] = int(params.get('stride', 0))
     df['extend_lens'] = int(params.get('extend', 0))
     df['turn_penalties'] = int(params.get('turn', 0))
+    df['class_extends'] = params.get(CLASS_EXTEND_KEY, '')   # '' = every class shares extend_lens
     return df
 
 
-def run_one_combo(model_token, t, s, e, tp, split):
+def run_one_combo(model_token, t, s, e, tp, split, class_extends=''):
     """Run detection+eval for a single (model, params, split) combo. Used by the parallel driver
     (run_parallel_sweep.py) which fans these out as independent subprocesses."""
     import cv2
@@ -270,7 +286,8 @@ def run_one_combo(model_token, t, s, e, tp, split):
                or os.path.basename(p).replace(cfg.MODEL_PREFIX, '') == model_token), None)
     if mp is None:
         raise SystemExit(f"[run-combo] model not found: {model_token}")
-    run_single_experiment(mp, os.path.basename(mp), t, s, e, tp, split, visualize=False)
+    run_single_experiment(mp, os.path.basename(mp), t, s, e, tp, split, visualize=False,
+                          class_extends=class_extends)
 
 
 def main():
@@ -283,12 +300,17 @@ def main():
                         default=list(cfg.EVAL_SPLITS),
                         help='Select splits to evaluate (default: both validation and test). '
                              'e.g. --split test (test only), --split validation test (both)')
-    parser.add_argument('--run-combo', nargs=6, metavar=('MODEL', 'THICK', 'STRIDE', 'EXTEND', 'TURN', 'SPLIT'),
-                        help='Run one (model, params, split) combo only, no aggregation (for the parallel driver).')
+    parser.add_argument('--run-combo', nargs='+',
+                        metavar='MODEL THICK STRIDE EXTEND TURN SPLIT [CEXT]',
+                        help='Run one (model, params, split) combo only, no aggregation (for the parallel '
+                             'driver). CEXT is an optional per-class extension spec such as 7:12.')
     args = parser.parse_args()
     if args.run_combo:
-        model, t, s, e, tp, split = args.run_combo
-        run_one_combo(model, int(t), int(s), int(e), int(tp), split)
+        if len(args.run_combo) not in (6, 7):
+            parser.error('--run-combo takes MODEL THICK STRIDE EXTEND TURN SPLIT [CEXT]')
+        model, t, s, e, tp, split = args.run_combo[:6]
+        cext = args.run_combo[6] if len(args.run_combo) == 7 else ''
+        run_one_combo(model, int(t), int(s), int(e), int(tp), split, cext)
         return
     splits = args.split
     if args.eval_only:

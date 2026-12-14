@@ -14,7 +14,7 @@ import config as cfg
 ENDPOINT_DOT_RADIUS = 4   # endpoint marker radius (smaller than merge_annotation's original 5)
 WHITE = (255, 255, 255)
 GAP = 20                  # gap between collage panels (px)
-SEPARATOR = 0             # gap color between panels (black) — separates white-background panels
+SEPARATOR = 255           # gap color between panels: white, so the gap disappears on the page
 
 
 def make_white_canvas(height, width):
@@ -94,6 +94,15 @@ def concat_vertical(images, gap=GAP):
     panels = [pad_to_width(img, width) for img in panels]
     separator = np.full((gap, width, 3), SEPARATOR, dtype=np.uint8)
     return np.vstack(_interleave(panels, separator))
+
+
+def concat_grid(images, columns, gap=GAP):
+    """Concatenates images row by row, `columns` per row, with gaps between and within rows."""
+    panels = [img for img in images if img is not None]
+    if not panels:
+        return None
+    rows = [concat_horizontal(panels[i:i + columns], gap) for i in range(0, len(panels), columns)]
+    return concat_vertical(rows, gap)
 
 
 def _interleave(panels, separator):

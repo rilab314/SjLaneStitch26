@@ -1,6 +1,6 @@
 import os
 
-DATA_ROOT = "/path/to/2026_LaneStitch_deploy"
+DATA_ROOT = "/path/to/2026_LaneStitch_deploy_v2"
 
 # ────────────────────────────────────────────────────────────────────── #
 # Datasets (the single authoritative GT for every downstream script).
@@ -13,9 +13,41 @@ DATA_ROOT = "/path/to/2026_LaneStitch_deploy"
 # ────────────────────────────────────────────────────────────────────── #
 DATASET_PATH = DATA_ROOT + "/ade20k"   # ADE20K semantic-seg dataset
 COCO_PATH = DATA_ROOT + "/coco"        # COCO instance-seg dataset
+META_PATH = DATA_ROOT + "/meta"        # per-image metadata shared by every run (image_meta.csv)
 
-# Folder name for outputs (prediction JSON, CSV, Figure, Table). Change it per run to keep results separate.
-RESULT_DIR = "results"
+# ────────────────────────────────────────────────────────────────────── #
+# Tile geometry. Every pixel->metre statement rests on these numbers. Each SEED label carries its
+# own tile footprint (MetaData.image_x1y1x2y2, EPSG:4326); measured over all 12,828 tiles it is
+# 195.80 x 195.89 m on a 768 px canvas, i.e. a ground sampling distance of 0.2550 m/px.
+# The metres-per-degree values are the WGS84 series evaluated at the dataset's mean latitude.
+# ────────────────────────────────────────────────────────────────────── #
+TILE_SIZE_PX = 768              # side of a SEED tile in pixels
+METERS_PER_DEG_LAT = 110987.0   # metres per degree of latitude at 37.5 N
+METERS_PER_DEG_LON = 88425.5    # metres per degree of longitude at 37.5 N
+GSD_M_PER_PIXEL = 0.2550        # ground sampling distance (metres per pixel)
+
+
+def px_to_m(pixels):
+    """Pixel distance -> ground distance in metres."""
+    return pixels * GSD_M_PER_PIXEL
+
+
+# Longitude separating the two cities of SEED-MAP, used for the region breakdown of the test split.
+CITY_BOUNDARY_LON = 126.815
+CITY_WEST = 'Incheon'
+CITY_EAST = 'Seoul'
+
+# ────────────────────────────────────────────────────────────────────── #
+# Outputs (prediction JSON, CSV, Figure, Table). Every run lives under DATA_ROOT/results/ in a
+# folder named after the date the experiment started plus that day's sequence number: yyyymmdd-n.
+# Only RUN_ID changes between runs; `python experiment/new_run.py --apply` allocates the next one.
+# Keep RUN_ID a fixed literal — run_parallel_sweep.py fans out subprocesses that must all resolve
+# to the same folder, so it must never be computed from the clock at import time.
+# ────────────────────────────────────────────────────────────────────── #
+RESULT_ROOT_DIR = "results"                            # parent folder holding every run
+RUN_ID = "20260101-1"                                  # this experiment's folder (yyyymmdd-n)
+RESULT_DIR = os.path.join(RESULT_ROOT_DIR, RUN_ID)     # DATA_ROOT-relative output folder
+RESULT_ROOT_PATH = os.path.join(DATA_ROOT, RESULT_ROOT_DIR)
 RESULT_PATH = os.path.join(DATA_ROOT, RESULT_DIR)
 
 # ────────────────────────────────────────────────────────────────────── #
@@ -26,12 +58,16 @@ RESULT_PATH = os.path.join(DATA_ROOT, RESULT_DIR)
 #   image/        : satellite images {basename}.png across all splits, when the release ships
 #                   them; otherwise the build falls back to the images in ade20k/images.
 #
-# SEED_MAP_v1.1 holds one polyline per lane and is the revision build_dataset.py converts, so
-# the build is a pure format conversion. It is produced from the raw SEED release
-# (SEED_MAP_v1.0, fragmented polylines) by dataprep/merge_annotation.py — see RAW_SEED_PATH.
+# The revisions form a chain, each produced from the previous one by one script:
+#   SEED_MAP_v1.0  raw release, one lane split across several polylines
+#     -> dataprep/merge_annotation.py   one polyline per lane
+#   SEED_MAP_v1.1  merged release (the one that ships with the dataset)
+#     -> dataprep/build_seed_v12.py     drops cross-split overlapping tiles and off-tile lanes
+#   SEED_MAP_v1.2  what build_dataset.py converts, so the build is pure format conversion
 # ────────────────────────────────────────────────────────────────────── #
-SEED_SOURCE_PATH = os.path.join(DATA_ROOT, "SEED_MAP_v1.1")  # merged SEED revision (build input)
-RAW_SEED_PATH = os.path.join(DATA_ROOT, "SEED_MAP_v1.0")     # raw release (merge_annotation input)
+SEED_SOURCE_PATH = os.path.join(DATA_ROOT, "SEED_MAP_v1.2")   # cleaned revision (build input)
+MERGED_SEED_PATH = os.path.join(DATA_ROOT, "SEED_MAP_v1.1")   # merged release (build_seed_v12 input)
+RAW_SEED_PATH = os.path.join(DATA_ROOT, "SEED_MAP_v1.0")      # raw release (merge_annotation input)
 
 SRC_DATASET_PATH = SEED_SOURCE_PATH
 SRC_IMAGE_DIR = os.path.join(SRC_DATASET_PATH, "image")
@@ -48,6 +84,7 @@ EVAL_SPLITS = ['validation', 'test']
 # The coco annotation file is instances_{split}2017.json (split = dataset.json key).
 ADE_SPLIT_DIR = {'train': 'training', 'validation': 'validation', 'test': 'test'}
 COCO_IMG_DIR = {'train': 'train2017', 'validation': 'val2017', 'test': 'test2017'}
+ORIGINAL_GT_VERSION = 'v1_0'   # suffix of the COCO GT built from the raw SEED release
 
 # Splits to evaluate and the split->model prediction folder name mapping.
 # Model inference saves the pure class-color masks to <model>/pred_val, <model>/pred_test
@@ -122,9 +159,27 @@ def coco_anno_path(split):
     return os.path.join(COCO_PATH, "annotations", f"instances_{split}2017.json")
 
 
+def coco_original_anno_path(split):
+    """Per-split COCO instance GT built from the raw SEED release (fragmented lanes).
+
+    Written by dataprep/build_original_gt.py and read by everything that compares the two
+    annotation versions (Table VIII, Fig. 8). It sits beside the consolidated GT with a
+    version suffix so the published path is never touched."""
+    root, ext = os.path.splitext(coco_anno_path(split))
+    return f"{root}_{ORIGINAL_GT_VERSION}{ext}"
+
+
 def coco_image_dir(split):
     """Per-split satellite image directory in the built coco dataset (COCO 2017 layout)."""
     return os.path.join(COCO_PATH, COCO_IMG_DIR[split])
+
+
+def result_dir(kind, key, split):
+    """Per-condition output folder of the revision experiments.
+
+    results/<RUN_ID>/<kind>/<key>/<split>/ — kind is the experiment family
+    (methods | ablation | gsd | gt) and key its member (lanestitch, b2_skeldp, base, x2, ...)."""
+    return os.path.join(RESULT_PATH, kind, key, split)
 
 
 def split_result_path(split):
@@ -184,5 +239,6 @@ MODEL_PREFIX = "satellite_ade20k_250925_"
 # an own sweep is available, so a fresh checkout reproduces the published run directly.
 # ────────────────────────────────────────────────────────────────────── #
 BEST_MODEL = "mask2former_large"
-BEST_PARAMS = {'thickness': 3, 'sample_stride': 5, 'extend_len': 20,
-               'turn_penalty': 5.0, 'merge_count': 3}
+BEST_PARAMS = {'thickness': 3, 'sample_stride': 5, 'extend_len': 10,
+               'turn_penalty': 5.0, 'merge_count': 3,
+               'class_extend_lens': {}}   # {class_id: px} overrides of extend_len, e.g. {7: 12}
